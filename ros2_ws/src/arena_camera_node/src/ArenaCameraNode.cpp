@@ -117,6 +117,30 @@ void ArenaCameraNode::parse_parameters_()
     nextParameterToDeclare = "gev_scftd";
     gev_scftd_ = this->declare_parameter<int64_t>("gev_scftd", 0);
 
+    nextParameterToDeclare = "ptp_restart_after";
+    // Experimental recovery: if this camera's PTP stays un-synced (Listening,
+    // Uncalibrated, ...) for this many seconds, turn PTP off and on again,
+    // up to 3 times. 0 = off. "unreadable" (camera not answering) is excluded.
+    ptp_restart_after_s_ = this->declare_parameter("ptp_restart_after", 20.0);
+
+    nextParameterToDeclare = "ptp_status_log";
+    // Poll PtpStatus once a second and log changes (diagnostic). false = off.
+    ptp_status_log_ = this->declare_parameter("ptp_status_log", true);
+
+    nextParameterToDeclare = "exposure_auto_lock_after";
+    // Seconds to let ExposureAuto=Once converge before forcing it Off (locking
+    // the current exposure). 0 (default) = off: locking too early can freeze a
+    // camera mid-convergence. Prefer exposure_auto_max to protect the rate.
+    exposure_auto_lock_after_s_ =
+        this->declare_parameter("exposure_auto_lock_after", 0.0);
+
+    nextParameterToDeclare = "exposure_auto_max";
+    // Upper limit (us) for auto exposure. 0 (default) = camera default limit.
+    // In trigger mode exposure + frame readout (~21 ms on TRT023S at full res)
+    // must fit in the trigger period, or the camera skips every other trigger:
+    // at 30 Hz keep exposure under ~12 ms (the launcher passes 10000).
+    exposure_auto_max_us_ = this->declare_parameter("exposure_auto_max", 0.0);
+
     nextParameterToDeclare = "mtu";
     // 0 (default) = leave the packet size to StreamAutoNegotiatePacketSize,
     // which picks jumbo frames when the NIC/switch support them. Forcing 1500
@@ -410,6 +434,19 @@ void ArenaCameraNode::run_()
     // this locks at whatever the lighting was at launch -- if the scene gets
     // brighter later in the run (shade -> sun) the frames blow out. Use a
     // static exposure_time for runs where that matters.
+    if (exposure_auto_max_us_ > 0.0) {
+      // [verify] LUCID node names; guarded so an unsupported camera just warns.
+      try {
+        auto nodemap = m_pDevice->GetNodeMap();
+        Arena::SetNodeValue<GenICam::gcstring>(nodemap, "ExposureAutoLimitAuto", "Off");
+        Arena::SetNodeValue<double>(nodemap, "ExposureAutoUpperLimit", exposure_auto_max_us_);
+        log_info("\tExposureAutoUpperLimit set to " +
+                 std::to_string(Arena::GetNodeValue<double>(nodemap, "ExposureAutoUpperLimit")) +
+                 " us");
+      } catch (GenICam::GenericException& e) {
+        log_warn(std::string("\tcould not cap auto exposure: ") + e.what());
+      }
+    }
     Arena::SetNodeValue<GenICam::gcstring>(m_pDevice->GetNodeMap(), "ExposureAuto", "Once");
     log_info("\tExposureAuto set to Once (will lock after convergence)");
   }
@@ -1247,11 +1284,38 @@ void ArenaCameraNode::log_exposure_state_()
     } catch (GenICam::GenericException&) {
     }
 
+    // Auto-exposure settings, to compare cameras when one never converges.
+    // Each read is optional: nodes a model lacks are shown as "n/a".
+    std::string ae = "";
+    auto rd_enum = [&](const char* n) {
+      try { ae += std::string(" ") + n + "=" +
+                  Arena::GetNodeValue<GenICam::gcstring>(nodemap, n).c_str(); }
+      catch (GenICam::GenericException&) { ae += std::string(" ") + n + "=n/a"; }
+    };
+    auto rd_num = [&](const char* n) {
+      try { ae += std::string(" ") + n + "=" +
+                  std::to_string(Arena::GetNodeValue<double>(nodemap, n)); }
+      catch (GenICam::GenericException&) {
+        try { ae += std::string(" ") + n + "=" +
+                    std::to_string(Arena::GetNodeValue<int64_t>(nodemap, n)); }
+        catch (GenICam::GenericException&) { ae += std::string(" ") + n + "=n/a"; }
+      }
+    };
+    rd_enum("ExposureAutoLimitAuto");
+    rd_num("ExposureAutoLowerLimit");
+    rd_num("ExposureAutoUpperLimit");
+    rd_num("ExposureAutoDamping");
+    rd_enum("ExposureAutoAlgorithm");
+    rd_num("TargetBrightness");
+    rd_enum("TriggerMode");
+    rd_num("AcquisitionFrameRate");
+
     const std::string mode = is_passed_exposure_time_ ? "STATIC" : "auto";
     log_info(std::string("\texposure state (") + mode +
              "): ExposureAuto=" + exposure_auto + " ExposureTime=" +
              std::to_string(exposure_us) + " us, GainAuto=" + gain_auto +
-             " Gain=" + std::to_string(gain_db) + " dB, Gamma=" + gamma_str);
+             " Gain=" + std::to_string(gain_db) + " dB, Gamma=" + gamma_str +
+             " |" + ae);
 
     if (is_passed_exposure_time_ &&
         (exposure_auto != "Off" || gain_auto != "Off")) {
@@ -1371,6 +1435,33 @@ void ArenaCameraNode::set_nodes_action_trigger_mode_()
 void ArenaCameraNode::ptp_status_timer_callback_()
 {
   if (!m_pDevice) return;
+  // Exposure right after startup is the pre-convergence default; log what auto
+  // exposure actually settled on, so slow frame rates can be explained.
+  ++m_status_ticks_;
+  if (exposure_auto_lock_after_s_ > 0.0 && !m_exposure_auto_checked_ &&
+      m_status_ticks_ >= static_cast<int>(exposure_auto_lock_after_s_) &&
+      is_passed_target_brightness_ && !is_passed_exposure_time_) {
+    m_exposure_auto_checked_ = true;
+    try {
+      auto nodemap = m_pDevice->GetNodeMap();
+      const std::string mode =
+          Arena::GetNodeValue<GenICam::gcstring>(nodemap, "ExposureAuto").c_str();
+      if (mode != "Off") {
+        Arena::SetNodeValue<GenICam::gcstring>(nodemap, "ExposureAuto", "Off");
+        log_warn("auto exposure did not converge within " +
+                 std::to_string(static_cast<int>(exposure_auto_lock_after_s_)) +
+                 " s (ExposureAuto was " + mode +
+                 "); locked at current exposure to keep the trigger rate");
+      }
+    } catch (GenICam::GenericException& e) {
+      log_warn(std::string("could not check/lock auto exposure: ") + e.what());
+    }
+  }
+  if (m_status_ticks_ == 5 || m_status_ticks_ == 60) {
+    log_info("exposure after " + std::to_string(m_status_ticks_) + " s:");
+    log_exposure_state_();
+  }
+  if (!ptp_status_log_) return;
   std::string status;
   try {
     status = Arena::GetNodeValue<GenICam::gcstring>(m_pDevice->GetNodeMap(),
@@ -1402,13 +1493,56 @@ void ArenaCameraNode::ptp_status_timer_callback_()
              std::to_string(held) + " s");
     m_ptp_last_warn_ = now;
   }
+
+  // Track how long PTP has been un-synced (across intermediate states).
+  if (status == "Slave") {
+    m_ptp_unsynced_ = false;
+  } else if (!m_ptp_unsynced_) {
+    m_ptp_unsynced_ = true;
+    m_ptp_unsynced_since_ = now;
+  }
+
+  // Experimental: restart PTP on a camera stuck un-synced.
+  if (ptp_restart_after_s_ > 0.0 && m_ptp_unsynced_ && status != "unreadable" &&
+      m_ptp_restarts_ < 3 &&
+      now - m_ptp_unsynced_since_ >
+          std::chrono::duration<double>(ptp_restart_after_s_)) {
+    ++m_ptp_restarts_;
+    log_warn("PTP RESTART " + std::to_string(m_ptp_restarts_) + "/3: " +
+             status + " for " +
+             std::to_string(static_cast<int>(ptp_restart_after_s_)) +
+             "+ s; turning PTP off and on");
+    try {
+      auto nodemap = m_pDevice->GetNodeMap();
+      Arena::SetNodeValue<bool>(nodemap, "PtpEnable", false);
+      std::this_thread::sleep_for(std::chrono::milliseconds(500));
+      Arena::SetNodeValue<bool>(nodemap, "PtpSlaveOnly", true);
+      Arena::SetNodeValue<bool>(nodemap, "PtpEnable", true);
+      m_ptp_locked_ = false;  // master: re-check lock before firing again
+    } catch (GenICam::GenericException& e) {
+      log_warn(std::string("PTP restart failed: ") + e.what());
+    }
+    m_ptp_unsynced_since_ = now;  // give the restart a full window
+  }
 }
 
 void ArenaCameraNode::set_nodes_ptp_()
 {
   auto nodemap = m_pDevice->GetNodeMap();
-  Arena::SetNodeValue<bool>(nodemap, "PtpEnable", true);
-  Arena::SetNodeValue<bool>(nodemap, "PtpSlaveOnly", true);
+  // Slave-only BEFORE enabling PTP, so the camera never runs PTP as a possible
+  // master (even briefly) and only ever follows the RTK grandmaster. If this
+  // model only allows PtpSlaveOnly while PTP is enabled, fall back to the old
+  // order (enable, then slave-only).
+  try {
+    Arena::SetNodeValue<bool>(nodemap, "PtpSlaveOnly", true);
+    Arena::SetNodeValue<bool>(nodemap, "PtpEnable", true);
+    log_info("\tPTP: slave-only set before enable");
+  } catch (GenICam::GenericException& e) {
+    log_warn(std::string("\tPTP: could not set slave-only before enable (") +
+             e.what() + "); using enable-then-slave-only");
+    Arena::SetNodeValue<bool>(nodemap, "PtpEnable", true);
+    Arena::SetNodeValue<bool>(nodemap, "PtpSlaveOnly", true);
+  }
   // The PTP domain must match the grandmaster (OXTS RTK) and the switch.
   // Default (0) leaves the camera at its default assumption, so the original
   // behavior is unchanged. A non-zero value is attempted in a try/catch since

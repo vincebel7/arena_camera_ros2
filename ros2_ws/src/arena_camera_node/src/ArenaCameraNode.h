@@ -103,6 +103,15 @@ class ArenaCameraNode : public rclcpp::Node
   std::chrono::steady_clock::time_point m_ptp_status_since_;
   std::chrono::steady_clock::time_point m_ptp_last_warn_;
   void ptp_status_timer_callback_();
+  int m_status_ticks_ = 0;
+  bool ptp_status_log_ = true;
+  double ptp_restart_after_s_ = 20.0;
+  int m_ptp_restarts_ = 0;
+  bool m_ptp_unsynced_ = false;
+  std::chrono::steady_clock::time_point m_ptp_unsynced_since_;
+  double exposure_auto_lock_after_s_ = 0.0;
+  bool m_exposure_auto_checked_ = false;
+  double exposure_auto_max_us_ = 0.0;
   // Serializes manual (/trigger_all) and continuous-timer fires.
   std::mutex m_fire_mutex_;
 
