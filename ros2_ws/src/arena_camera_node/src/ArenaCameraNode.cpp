@@ -1,11 +1,17 @@
 #include <algorithm>  // std::max (ptp-lock attempt count)
 #include <chrono>     // config-step timing
 #include <cstring>    // memcopy
+#include <fstream>    // std::ifstream
 #include <stdexcept>  // std::runtime_err
 #include <string>
+#include <vector>
+
+// JSON
+#include <nlohmann/json.hpp>
 
 // ROS
 #include "rmw/types.h"
+#include <sensor_msgs/distortion_models.hpp>
 
 // ArenaSDK
 #include "ArenaCameraNode.h"
@@ -119,7 +125,29 @@ void ArenaCameraNode::parse_parameters_()
     topic_ = this->declare_parameter(
         "topic", std::string("/") + this->get_name() + "/images");
     // no need to is_passed_topic_
-    
+
+    nextParameterToDeclare = "camera_info_url";
+    camera_info_url_ = this->declare_parameter("camera_info_url", "");
+    // empty means camera_info_manager default
+    // (~/.ros/camera_info/<camera_name>.yaml) or uncalibrated
+
+    nextParameterToDeclare = "camera_intrinsics_file";
+    camera_intrinsics_file_ =
+        this->declare_parameter("camera_intrinsics_file", "");
+    // JSON intrinsics e.g. camera_intrinsics/intrinsics_matlab-cam1.json
+    // overrides camera_info_url when passed
+
+    nextParameterToDeclare = "camera_info_topic";
+    // default is a sibling of the image topic
+    // e.g. /arena_camera_node/images -> /arena_camera_node/camera_info
+    auto last_slash = topic_.rfind('/');
+    auto default_camera_info_topic =
+        (last_slash == std::string::npos ? std::string("")
+                                         : topic_.substr(0, last_slash + 1)) +
+        "camera_info";
+    camera_info_topic_ = this->declare_parameter("camera_info_topic",
+                                                 default_camera_info_topic);
+
     nextParameterToDeclare = "qos_history";
     pub_qos_history_ = this->declare_parameter("qos_history", "");
     is_passed_pub_qos_history_ = pub_qos_history_ != "";
@@ -280,6 +308,29 @@ void ArenaCameraNode::initialize_()
                << '\n';
 
   log_info(pub_qos_info.str());
+
+  //
+  // Camera info ------------------------------------------------------------
+  //
+  // also provides the set_camera_info service used by camera_calibration
+  m_camera_info_manager_ =
+      std::make_shared<camera_info_manager::CameraInfoManager>(
+          this, camera_name_, camera_info_url_);
+  if (!camera_intrinsics_file_.empty()) {
+    if (!camera_info_url_.empty()) {
+      log_warn("camera_intrinsics_file overrides camera_info_url");
+    }
+    m_camera_info_manager_->setCameraInfo(
+        load_camera_intrinsics_(camera_intrinsics_file_));
+    log_info(std::string("camera intrinsics loaded from ") +
+             camera_intrinsics_file_);
+  }
+  m_pub_camera_info_ = this->create_publisher<sensor_msgs::msg::CameraInfo>(
+      camera_info_topic_, pub_qos_);
+  log_info(std::string("camera info published to ") + camera_info_topic_ +
+           (m_camera_info_manager_->isCalibrated()
+                ? " (calibrated)"
+                : " (uncalibrated; only width/height are set)"));
 }
 
 void ArenaCameraNode::wait_for_device_timer_callback_()
@@ -318,6 +369,18 @@ void ArenaCameraNode::run_()
     }
   });
   set_nodes_();
+
+  if (m_camera_info_manager_->isCalibrated()) {
+    auto camera_info = m_camera_info_manager_->getCameraInfo();
+    if (camera_info.width != width_ || camera_info.height != height_) {
+      log_warn(std::string("camera calibration resolution ") +
+               std::to_string(camera_info.width) + "X" +
+               std::to_string(camera_info.height) +
+               " does not match image resolution " + std::to_string(width_) +
+               "X" + std::to_string(height_));
+    }
+  }
+
   m_pDevice->StartStream();
 
   if (is_passed_target_brightness_ && !is_passed_exposure_time_) {
@@ -375,7 +438,9 @@ void ArenaCameraNode::publish_images_()
       pImage = m_pDevice->GetImage(1000);
       msg_form_image_(pImage, *p_image_msg);
 
+      auto header = p_image_msg->header;
       m_pub_->publish(std::move(p_image_msg));
+      publish_camera_info_(header);
 
       log_info(std::string("image ") + std::to_string(pImage->GetFrameId()) +
                " published to " + topic_);
@@ -412,7 +477,9 @@ void ArenaCameraNode::publish_images_action_()
           static_cast<uint64_t>(action_get_image_timeout_ms_));
       auto p_image_msg = std::make_unique<sensor_msgs::msg::Image>();
       msg_form_image_(pImage, *p_image_msg);
+      auto header = p_image_msg->header;
       m_pub_->publish(std::move(p_image_msg));
+      publish_camera_info_(header);
       log_info(std::string("image ") + std::to_string(pImage->GetFrameId()) +
                " published to " + topic_);
       m_pDevice->RequeueBuffer(pImage);
@@ -609,10 +676,17 @@ void ArenaCameraNode::msg_form_image_(Arena::IImage* pImage,
     //      - stamp.sec
     //      - stamp.nanosec
     //      - Frame ID
-    image_msg.header.stamp.sec =
-        static_cast<uint32_t>(pImage->GetTimestampNs() / 1000000000);
+    //
+    // The camera timestamp is PTP time (TAI). Convert it to UTC so stamps line
+    // up with the other sensors (lidar etc.). Only the published stamp is
+    // shifted; action-command scheduling stays on raw PTP time.
+    // TAI - UTC = 37 s since 2017-01-01; update if a leap second is added.
+    constexpr int64_t kTaiUtcOffsetNs = 37LL * 1000000000LL;
+    const int64_t utc_ns =
+        static_cast<int64_t>(pImage->GetTimestampNs()) - kTaiUtcOffsetNs;
+    image_msg.header.stamp.sec = static_cast<int32_t>(utc_ns / 1000000000);
     image_msg.header.stamp.nanosec =
-        static_cast<uint32_t>(pImage->GetTimestampNs() % 1000000000);
+        static_cast<uint32_t>(utc_ns % 1000000000);
     image_msg.header.frame_id = camera_name_;
 
     //
@@ -661,6 +735,72 @@ void ArenaCameraNode::msg_form_image_(Arena::IImage* pImage,
   }
 }
 
+sensor_msgs::msg::CameraInfo ArenaCameraNode::load_camera_intrinsics_(
+    const std::string& path)
+{
+  std::ifstream file(path);
+  if (!file) {
+    throw std::runtime_error("could not open camera_intrinsics_file " + path);
+  }
+
+  sensor_msgs::msg::CameraInfo camera_info;
+  try {
+    auto intrinsics = nlohmann::json::parse(file);
+
+    camera_info.width = intrinsics.at("image_width").get<uint32_t>();
+    camera_info.height = intrinsics.at("image_height").get<uint32_t>();
+
+    // K: 3x3 row-major, principal point 0-based (OpenCV)
+    auto& camera_matrix = intrinsics.at("camera_matrix");
+    for (size_t row = 0; row < 3; ++row) {
+      for (size_t col = 0; col < 3; ++col) {
+        camera_info.k[row * 3 + col] =
+            camera_matrix.at(row).at(col).get<double>();
+      }
+    }
+
+    // D: OpenCV order (k1, k2, p1, p2, k3[, k4, k5, k6])
+    camera_info.d = intrinsics.at("dist_coeffs").get<std::vector<double>>();
+  } catch (nlohmann::json::exception& e) {
+    throw std::runtime_error("invalid camera_intrinsics_file " + path + ": " +
+                             e.what());
+  }
+
+  if (camera_info.d.size() == 5) {
+    camera_info.distortion_model = sensor_msgs::distortion_models::PLUMB_BOB;
+  } else if (camera_info.d.size() == 8) {
+    camera_info.distortion_model =
+        sensor_msgs::distortion_models::RATIONAL_POLYNOMIAL;
+  } else {
+    throw std::runtime_error(
+        "camera_intrinsics_file " + path + " has " +
+        std::to_string(camera_info.d.size()) +
+        " dist_coeffs; expected 5 (plumb_bob) or 8 (rational_polynomial)");
+  }
+
+  // monocular: no rectification rotation, projection is K
+  const auto& k = camera_info.k;
+  camera_info.r = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+  camera_info.p = {k[0], k[1], k[2], 0, k[3], k[4], k[5], 0, k[6], k[7], k[8], 0};
+
+  return camera_info;
+}
+
+void ArenaCameraNode::publish_camera_info_(const std_msgs::msg::Header& header)
+{
+  auto p_camera_info_msg = std::make_unique<sensor_msgs::msg::CameraInfo>(
+      m_camera_info_manager_->getCameraInfo());
+
+  // uncalibrated: still report the image size
+  if (p_camera_info_msg->width == 0 || p_camera_info_msg->height == 0) {
+    p_camera_info_msg->width = static_cast<uint32_t>(width_);
+    p_camera_info_msg->height = static_cast<uint32_t>(height_);
+  }
+  p_camera_info_msg->header = header;
+
+  m_pub_camera_info_->publish(std::move(p_camera_info_msg));
+}
+
 void ArenaCameraNode::publish_an_image_on_trigger_(
     std::shared_ptr<std_srvs::srv::Trigger::Request> request /*unused*/,
     std::shared_ptr<std_srvs::srv::Trigger::Response> response)
@@ -703,7 +843,9 @@ void ArenaCameraNode::publish_an_image_on_trigger_(
     auto msg = std::string("image ") + std::to_string(pImage->GetFrameId()) +
                " published to " + topic_;
     msg_form_image_(pImage, *p_image_msg);
+    auto header = p_image_msg->header;
     m_pub_->publish(std::move(p_image_msg));
+    publish_camera_info_(header);
     response->message = msg;
     response->success = true;
 
