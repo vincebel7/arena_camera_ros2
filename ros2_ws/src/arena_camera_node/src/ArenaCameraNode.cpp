@@ -334,6 +334,13 @@ void ArenaCameraNode::run_()
   // in the (too bright) images.
   log_exposure_state_();
 
+  if (trigger_mode_activated_) {
+    // PTP is enabled in synchronized mode: report its status on every camera.
+    m_ptp_status_timer_ = this->create_wall_timer(
+        std::chrono::seconds(1),
+        std::bind(&ArenaCameraNode::ptp_status_timer_callback_, this));
+  }
+
   if (!trigger_mode_activated_) {
     // free-run: blocking publish loop, exactly as before.
     publish_images_();
@@ -1182,6 +1189,42 @@ void ArenaCameraNode::set_nodes_action_trigger_mode_()
       std::to_string(action_device_key_) +
       " group_key=" + std::to_string(action_group_key_) +
       " group_mask=" + std::to_string(action_group_mask_));
+}
+
+void ArenaCameraNode::ptp_status_timer_callback_()
+{
+  if (!m_pDevice) return;
+  std::string status;
+  try {
+    status = Arena::GetNodeValue<GenICam::gcstring>(m_pDevice->GetNodeMap(),
+                                                    "PtpStatus")
+                 .c_str();
+  } catch (GenICam::GenericException&) {
+    status = "unreadable";
+  }
+  auto now = std::chrono::steady_clock::now();
+  if (status != m_ptp_last_status_) {
+    std::string msg = "PTP status: " +
+                      (m_ptp_last_status_.empty() ? std::string("(start)")
+                                                  : m_ptp_last_status_) +
+                      " -> " + status;
+    if (!m_ptp_last_status_.empty()) {
+      auto held = std::chrono::duration_cast<std::chrono::seconds>(
+                      now - m_ptp_status_since_).count();
+      msg += " (after " + std::to_string(held) + " s)";
+    }
+    if (status == "Slave") log_info(msg); else log_warn(msg);
+    m_ptp_last_status_ = status;
+    m_ptp_status_since_ = now;
+    m_ptp_last_warn_ = now;
+  } else if (status != "Slave" &&
+             now - m_ptp_last_warn_ > std::chrono::seconds(10)) {
+    auto held = std::chrono::duration_cast<std::chrono::seconds>(
+                    now - m_ptp_status_since_).count();
+    log_warn("PTP NOT SYNCED: still " + status + " for " +
+             std::to_string(held) + " s");
+    m_ptp_last_warn_ = now;
+  }
 }
 
 void ArenaCameraNode::set_nodes_ptp_()

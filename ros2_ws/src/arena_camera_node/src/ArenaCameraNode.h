@@ -91,6 +91,14 @@ class ArenaCameraNode : public rclcpp::Node
   std::atomic<bool> m_stop_acquisition_{false};
   // Latched once this device's PtpStatus has settled on "Slave".
   std::atomic<bool> m_ptp_locked_{false};
+  // Per-camera PTP health (every camera, not just the action master): poll
+  // PtpStatus once a second, log every change, and warn every 10 s while not
+  // synced. Runs for the whole session so mid-run sync loss is visible too.
+  rclcpp::TimerBase::SharedPtr m_ptp_status_timer_;
+  std::string m_ptp_last_status_;
+  std::chrono::steady_clock::time_point m_ptp_status_since_;
+  std::chrono::steady_clock::time_point m_ptp_last_warn_;
+  void ptp_status_timer_callback_();
   // Serializes manual (/trigger_all) and continuous-timer fires.
   std::mutex m_fire_mutex_;
 
