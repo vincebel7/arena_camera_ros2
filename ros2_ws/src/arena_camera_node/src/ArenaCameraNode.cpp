@@ -1,4 +1,5 @@
 #include <algorithm>  // std::max (ptp-lock attempt count)
+#include <chrono>     // config-step timing
 #include <cstring>    // memcopy
 #include <stdexcept>  // std::runtime_err
 #include <string>
@@ -20,6 +21,9 @@ void ArenaCameraNode::parse_parameters_()
     serial_ = std::to_string(serial_integer);
     is_passed_serial_ = serial_integer != 0;
       
+    nextParameterToDeclare = "load_default_profile";
+    load_default_profile_ = this->declare_parameter("load_default_profile", true);
+
     nextParameterToDeclare = "pixelformat";
     pixelformat_ros_ = this->declare_parameter("pixelformat", "");
     is_passed_pixelformat_ros_ = pixelformat_ros_ != "";
@@ -146,7 +150,15 @@ void ArenaCameraNode::initialize_()
           log_info("System is destroyed");
         }
       });
-  m_pSystem.reset(Arena::OpenSystem());
+  // NOTE: shared_ptr::reset(raw) REPLACES the custom deleter above with plain
+  // `delete`, which is wrong for Arena objects (segfault on shutdown). Pass the
+  // deleter explicitly so CloseSystem runs exactly once.
+  m_pSystem.reset(Arena::OpenSystem(), [this](Arena::ISystem* pSystem) {
+    if (pSystem) {
+      Arena::CloseSystem(pSystem);
+      log_info("System is destroyed");
+    }
+  });
 
   // Custom deleter for device
   m_pDevice =
@@ -298,7 +310,13 @@ void ArenaCameraNode::wait_for_device_timer_callback_()
 void ArenaCameraNode::run_()
 {
   auto device = create_device_ros_();
-  m_pDevice.reset(device);
+  // Explicit deleter (see note in initialize_): DestroyDevice, never `delete`.
+  m_pDevice.reset(device, [this](Arena::IDevice* pDevice) {
+    if (m_pSystem && pDevice) {
+      m_pSystem->DestroyDevice(pDevice);
+      log_info("Device is destroyed");
+    }
+  });
   set_nodes_();
   m_pDevice->StartStream();
 
@@ -724,37 +742,119 @@ Arena::IDevice* ArenaCameraNode::create_device_ros_()
         "camera(s) were disconnected after they were discovered");
   }
 
-  auto index = 0;
+  // A camera that is busy (or still recovering) can miss a discovery round,
+  // so retry for a while instead of aborting on the first miss.
+  size_t index = 0;
   if (is_passed_serial_) {
-    index = DeviceInfoHelper::get_index_of_serial(device_infos, serial_);
+    auto t0 = std::chrono::steady_clock::now();
+    while (true) {
+      try {
+        index = DeviceInfoHelper::get_index_of_serial(device_infos, serial_);
+        break;
+      } catch (std::invalid_argument&) {
+        if (!rclcpp::ok() ||
+            std::chrono::steady_clock::now() - t0 > std::chrono::seconds(30)) {
+          throw;
+        }
+        log_warn("\tserial " + serial_ + " not found in discovery (" +
+                 std::to_string(device_infos.size()) +
+                 " devices), retrying...");
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        m_pSystem->UpdateDevices(500);
+        device_infos = m_pSystem->GetDevices();
+      }
+    }
   }
 
   auto pDevice = m_pSystem->CreateDevice(device_infos.at(index));
   log_info(std::string("device created ") +
            DeviceInfoHelper::info(device_infos.at(index)));
+  // Log firmware so every run's per-camera log records it.
+  try {
+    GenICam::gcstring fw = Arena::GetNodeValue<GenICam::gcstring>(
+        pDevice->GetNodeMap(), "DeviceFirmwareVersion");
+    log_info(std::string("firmware serial=") + serial_ + " DeviceFirmwareVersion=" + fw.c_str());
+  } catch (GenICam::GenericException& e) {
+    log_info(std::string("firmware read failed: ") + e.what());
+  }
   return pDevice;
 }
 
+// --- config timing (diagnostic) ---
+// Runs fn and logs a WARN with the step name if it took longer than
+// slow_ms. Used to find which camera register write stalls during setup.
+#define ARENA_TIMED(name, slow_ms, ...)                                        \
+  do {                                                                         \
+    auto _t0 = std::chrono::steady_clock::now();                               \
+    __VA_ARGS__;                                                               \
+    double _ms = std::chrono::duration<double, std::milli>(                    \
+                     std::chrono::steady_clock::now() - _t0).count();          \
+    if (_ms > (slow_ms))                                                       \
+      log_warn(std::string("\t[slow] ") + (name) + " took " +                  \
+               std::to_string(static_cast<int>(_ms)) + " ms");                 \
+  } while (0)
+
 void ArenaCameraNode::set_nodes_()
 {
-  set_nodes_load_default_profile_();
-  set_nodes_roi_();
-  set_nodes_gain_();
+  // Robustness: cameras occasionally go unresponsive for ~10-15 s during setup
+  // (register writes return GC_ERR_BUSY or time out). Previously that threw out
+  // of setup and aborted the process with no cleanup, which left the camera
+  // wedged until a power cycle. Each step is idempotent, so retry it until it
+  // succeeds or kStepDeadline passes. Stop retrying on Ctrl+C. If a step still
+  // fails, the exception propagates to main(), which releases the camera
+  // cleanly before exiting.
+  const auto kStepDeadline = std::chrono::seconds(30);
+  auto step = [this, kStepDeadline](const std::string& name, auto&& fn) {
+    auto t0 = std::chrono::steady_clock::now();
+    int attempt = 0;
+    while (true) {
+      ++attempt;
+      std::string err;
+      try {
+        fn();
+        double ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t0).count();
+        if (ms > 300 || attempt > 1)
+          log_warn("\t[slow] step " + name + " took " +
+                   std::to_string(static_cast<int>(ms)) + " ms (" +
+                   std::to_string(attempt) + " attempt(s))");
+        return;
+      } catch (GenICam::GenericException& e) {
+        err = e.what();
+      } catch (std::exception& e) {
+        err = e.what();
+      }
+      bool out_of_time =
+          std::chrono::steady_clock::now() - t0 > kStepDeadline;
+      if (!rclcpp::ok() || out_of_time) {
+        log_err("\t[FAIL] step " + name + " gave up after " +
+                std::to_string(attempt) + " attempt(s): " + err);
+        throw std::runtime_error("setup step '" + name + "' failed: " + err);
+      }
+      log_warn("\t[retry] step " + name + " attempt " +
+               std::to_string(attempt) + " failed: " + err.substr(0, 160));
+      std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+  };
+
+  step("load_default_profile", [&] { set_nodes_load_default_profile_(); });
+  step("roi", [&] { set_nodes_roi_(); });
+  step("gain", [&] { set_nodes_gain_(); });
   // Apply the flip BEFORE PixelFormat: flipping changes the effective Bayer
   // order, so the camera must already be reversed for the matching Bayer
   // PixelFormat (e.g. bayer_bggr8 for a 180 flip of an RGGB sensor) to be valid.
-  set_nodes_reverse_();
-  set_nodes_pixelformat_();
-  set_nodes_exposure_();
-  set_nodes_target_brightness_();
-  set_nodes_gamma_();
+  step("reverse", [&] { set_nodes_reverse_(); });
+  step("pixelformat", [&] { set_nodes_pixelformat_(); });
+  step("exposure", [&] { set_nodes_exposure_(); });
+  step("target_brightness", [&] { set_nodes_target_brightness_(); });
+  step("gamma", [&] { set_nodes_gamma_(); });
   if (trigger_mode_activated_) {
     // trigger_mode=true: synchronized capture via PTP + scheduled GigE Vision
     // action commands. The action command gates every frame, so the free-run
     // AcquisitionFrameRate is intentionally NOT enabled here (see
     // set_nodes_action_trigger_mode_()).
-    set_nodes_action_trigger_mode_();
-    set_nodes_ptp_();
+    step("action_trigger_mode", [&] { set_nodes_action_trigger_mode_(); });
+    step("ptp", [&] { set_nodes_ptp_(); });
   } else {
     // trigger_mode=false: free-run, exactly as before.
     set_nodes_trigger_mode_();
@@ -771,6 +871,10 @@ void ArenaCameraNode::set_nodes_()
 
 void ArenaCameraNode::set_nodes_load_default_profile_()
 {
+  if (!load_default_profile_) {
+    log_info("\tdefault profile load SKIPPED (load_default_profile=false)");
+    return;
+  }
   auto nodemap = m_pDevice->GetNodeMap();
   // device run on default profile all the time if no args are passed
   // otherwise, overwise only these params
@@ -1048,25 +1152,25 @@ void ArenaCameraNode::set_nodes_action_trigger_mode_()
 
   // Trigger configuration: capture exactly one frame per scheduled action
   // command. Select the trigger first, then enable it and route it to Action0.
-  Arena::SetNodeValue<GenICam::gcstring>(nodemap, "TriggerSelector",
-                                         "FrameStart");
-  Arena::SetNodeValue<GenICam::gcstring>(nodemap, "TriggerMode", "On");
-  Arena::SetNodeValue<GenICam::gcstring>(nodemap, "TriggerSource", "Action0");
+  ARENA_TIMED("TriggerSelector", 100, Arena::SetNodeValue<GenICam::gcstring>(nodemap, "TriggerSelector",
+                                         "FrameStart"));
+  ARENA_TIMED("TriggerMode", 100, Arena::SetNodeValue<GenICam::gcstring>(nodemap, "TriggerMode", "On"));
+  ARENA_TIMED("TriggerSource", 100, Arena::SetNodeValue<GenICam::gcstring>(nodemap, "TriggerSource", "Action0"));
 
   // Action command configuration. These keys/mask MUST be identical on all six
   // cameras and on the fire command (see fire_scheduled_action_command_()).
-  Arena::SetNodeValue<GenICam::gcstring>(nodemap, "ActionUnconditionalMode",
-                                         "On");
-  Arena::SetNodeValue<int64_t>(nodemap, "ActionSelector", 0);
-  Arena::SetNodeValue<int64_t>(nodemap, "ActionDeviceKey", action_device_key_);
-  Arena::SetNodeValue<int64_t>(nodemap, "ActionGroupKey", action_group_key_);
-  Arena::SetNodeValue<int64_t>(nodemap, "ActionGroupMask", action_group_mask_);
+  ARENA_TIMED("ActionUnconditionalMode", 100, Arena::SetNodeValue<GenICam::gcstring>(nodemap, "ActionUnconditionalMode",
+                                         "On"));
+  ARENA_TIMED("ActionSelector", 100, Arena::SetNodeValue<int64_t>(nodemap, "ActionSelector", 0));
+  ARENA_TIMED("ActionDeviceKey", 100, Arena::SetNodeValue<int64_t>(nodemap, "ActionDeviceKey", action_device_key_));
+  ARENA_TIMED("ActionGroupKey", 100, Arena::SetNodeValue<int64_t>(nodemap, "ActionGroupKey", action_group_key_));
+  ARENA_TIMED("ActionGroupMask", 100, Arena::SetNodeValue<int64_t>(nodemap, "ActionGroupMask", action_group_mask_));
 
   // The scheduled action command fully gates acquisition; do not also cap the
   // free-run acquisition frame rate (which could silently drop triggered
   // frames). Guarded because the node may be read-only in some device states.
   try {
-    Arena::SetNodeValue<bool>(nodemap, "AcquisitionFrameRateEnable", false);
+    ARENA_TIMED("AcquisitionFrameRateEnable", 100, Arena::SetNodeValue<bool>(nodemap, "AcquisitionFrameRateEnable", false));
   } catch (GenICam::GenericException&) {
     // not fatal; leave the camera's default frame-rate gating in place
   }

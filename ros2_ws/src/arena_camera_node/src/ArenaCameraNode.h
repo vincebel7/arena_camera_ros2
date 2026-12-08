@@ -49,17 +49,21 @@ class ArenaCameraNode : public rclcpp::Node
     if (m_acquisition_thread_.joinable()) {
       m_acquisition_thread_.join();
     }
+    // m_pDevice / m_pSystem are shared_ptrs with custom deleters that already
+    // call DestroyDevice / CloseSystem (see initialize_()). Calling those here
+    // AND then resetting the pointer destroyed each object twice -> segfault
+    // on Ctrl+C, so the camera was never released cleanly. Reset only; the
+    // deleters do the cleanup exactly once. Device before system.
     if (m_pDevice) {
       try {
         m_pDevice->StopStream();
       } catch (...) {}
-      m_pSystem->DestroyDevice(m_pDevice.get());
-      m_pDevice = nullptr;
+      m_pDevice.reset();
     }
     if (m_pSystem) {
-      Arena::CloseSystem(m_pSystem.get());
-      m_pSystem = nullptr;
+      m_pSystem.reset();
     }
+    log_info("Shutdown complete: device released");
   }
 
   void log_debug(std::string msg) { RCLCPP_DEBUG(this->get_logger(), msg.c_str()); };
@@ -122,6 +126,7 @@ class ArenaCameraNode : public rclcpp::Node
   bool is_passed_pixelformat_ros_;
 
   bool trigger_mode_activated_;
+  bool load_default_profile_ = true;  // false = skip UserSetLoad Default (diagnostic)
 
   double frame_rate_;
 
