@@ -117,6 +117,26 @@ void ArenaCameraNode::parse_parameters_()
     nextParameterToDeclare = "gev_scftd";
     gev_scftd_ = this->declare_parameter<int64_t>("gev_scftd", 0);
 
+    nextParameterToDeclare = "mtu";
+    // 0 (default) = leave the packet size to StreamAutoNegotiatePacketSize,
+    // which picks jumbo frames when the NIC/switch support them. Forcing 1500
+    // here would silently undo jumbo frames on the vehicle.
+    mtu_ = this->declare_parameter<int64_t>("mtu", 0);
+
+    nextParameterToDeclare = "white_balance_enable";
+    white_balance_enable_ = this->declare_parameter("white_balance_enable", true);
+
+    nextParameterToDeclare = "white_balance_auto";
+    white_balance_auto_ = this->declare_parameter("white_balance_auto", std::string("Continuous"));
+    // Only touch white balance when either parameter is passed explicitly, so
+    // launches that don't ask for it keep the camera's own default behavior.
+    {
+      const auto& overrides =
+          this->get_node_parameters_interface()->get_parameter_overrides();
+      white_balance_passed_ = overrides.count("white_balance_enable") > 0 ||
+                              overrides.count("white_balance_auto") > 0;
+    }
+
     nextParameterToDeclare = "camera_name";
     camera_name_ = this->declare_parameter("camera_name", "arena_camera");
     // no need to is_passed_camera_name_
@@ -381,7 +401,9 @@ void ArenaCameraNode::run_()
     }
   }
 
+  log_info("\tset_nodes_ complete, starting stream...");
   m_pDevice->StartStream();
+  log_info("\tstream started");
 
   if (is_passed_target_brightness_ && !is_passed_exposure_time_) {
     // Autoexposure mode: converge once on the startup scene, then lock. NOTE
@@ -1011,9 +1033,22 @@ void ArenaCameraNode::set_nodes_()
     set_nodes_frame_rate_();
   }
   // configure Auto Negotiate Packet Size and Packet Resend
-  Arena::SetNodeValue<bool>(m_pDevice->GetTLStreamNodeMap(), "StreamAutoNegotiatePacketSize", true);
-  Arena::SetNodeValue<bool>(m_pDevice->GetTLStreamNodeMap(), "StreamPacketResendEnable", true);
+  log_info("\tconfiguring TL stream nodes...");
+  try {
+    Arena::SetNodeValue<bool>(m_pDevice->GetTLStreamNodeMap(), "StreamAutoNegotiatePacketSize", true);
+    log_info("\t\tStreamAutoNegotiatePacketSize set");
+  } catch (GenICam::GenericException& e) {
+    log_warn(std::string("\tcould not set StreamAutoNegotiatePacketSize: ") + e.what());
+  } catch (...) {}
+  try {
+    Arena::SetNodeValue<bool>(m_pDevice->GetTLStreamNodeMap(), "StreamPacketResendEnable", true);
+    log_info("\t\tStreamPacketResendEnable set");
+  } catch (GenICam::GenericException& e) {
+    log_warn(std::string("\tcould not set StreamPacketResendEnable: ") + e.what());
+  } catch (...) {}
   set_nodes_transmission_delay_();
+  set_nodes_mtu_();
+  set_nodes_white_balance_();
 
   //set_nodes_test_pattern_image_();
 }
@@ -1435,6 +1470,48 @@ void ArenaCameraNode::set_nodes_transmission_delay_()
                std::to_string(gev_scftd_));
     } catch (GenICam::GenericException& e) {
       log_warn(std::string("\tcould not set GevSCFTD: ") + e.what());
+    }
+  }
+}
+
+void ArenaCameraNode::set_nodes_mtu_()
+{
+  if (mtu_ <= 0) {
+    return;  // keep the auto-negotiated packet size
+  }
+  auto nodemap = m_pDevice->GetNodeMap();
+  try {
+    Arena::SetNodeValue<int64_t>(nodemap, "GevSCPSPacketSize", mtu_);
+    log_info(std::string("\tGevSCPSPacketSize (MTU) set to ") + std::to_string(mtu_));
+  } catch (GenICam::GenericException& e) {
+    log_warn(std::string("\tcould not set GevSCPSPacketSize: ") + e.what());
+  }
+}
+
+void ArenaCameraNode::set_nodes_white_balance_()
+{
+  if (!white_balance_passed_) {
+    return;  // camera default white balance
+  }
+  auto nodemap = m_pDevice->GetNodeMap();
+
+  // BalanceWhiteEnable is the master toggle. Mono cameras may not expose it.
+  try {
+    Arena::SetNodeValue<bool>(nodemap, "BalanceWhiteEnable", white_balance_enable_);
+    log_info(std::string("\tBalanceWhiteEnable set to ") +
+             (white_balance_enable_ ? "true" : "false"));
+  } catch (GenICam::GenericException& e) {
+    log_warn(std::string("\tcould not set BalanceWhiteEnable: ") + e.what());
+  }
+
+  // BalanceWhiteAuto only takes effect when white balance is enabled.
+  if (white_balance_enable_) {
+    try {
+      Arena::SetNodeValue<GenICam::gcstring>(nodemap, "BalanceWhiteAuto",
+                                             white_balance_auto_.c_str());
+      log_info(std::string("\tBalanceWhiteAuto set to ") + white_balance_auto_);
+    } catch (GenICam::GenericException& e) {
+      log_warn(std::string("\tcould not set BalanceWhiteAuto: ") + e.what());
     }
   }
 }
