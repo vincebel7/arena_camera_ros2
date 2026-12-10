@@ -447,8 +447,8 @@ void ArenaCameraNode::run_()
         log_warn(std::string("\tcould not cap auto exposure: ") + e.what());
       }
     }
-    Arena::SetNodeValue<GenICam::gcstring>(m_pDevice->GetNodeMap(), "ExposureAuto", "Once");
-    log_info("\tExposureAuto set to Once (will lock after convergence)");
+    Arena::SetNodeValue<GenICam::gcstring>(m_pDevice->GetNodeMap(), "ExposureAuto", "Continuous");
+    log_info("\tExposureAuto set to Continuous (capped)");
   }
 
   // Read back what the camera is actually doing now that it is streaming, so a
